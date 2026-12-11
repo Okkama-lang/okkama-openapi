@@ -1,0 +1,218 @@
+module openapi/schema;
+
+// JSON Schema (draft 2020-12, as OpenAPI 3.1 uses it) for request and
+// response bodies, written out by hand: nothing is guessed from a handler.
+//
+//     let note = SchemaObject(
+//         properties: [
+//             SchemaProperty(name: "id", schema: SchemaInteger(), required: true),
+//             SchemaProperty(name: "body", schema: SchemaString(), required: true),
+//             SchemaProperty(name: "tags", schema: SchemaArray(SchemaString()))
+//         ]
+//     );
+//     SchemaReference("Note");             // #/components/schemas/Note
+//
+// Each schema is its own JSON with its members in a fixed order, so the same
+// declaration always gives the same document.
+
+import "json" take Json, JsonField;
+
+// A schema: anything that can say itself as JSON.
+role Schema {
+    // The schema's JSON.
+    json() is Json;
+}
+
+// A string, optionally with a format ("date-time", "uuid", "email") and a
+// description.
+object SchemaString does Schema {
+    has format, description is string;
+
+    // Any string.
+    SchemaString(format is string = "", description is string = "") {
+        self.format = format;
+        self.description = description;
+    }
+
+    // The schema\'s JSON.
+    json() is Json {
+        SchemaJson(kind: "string", format: format, description: description).json();
+    }
+}
+
+// An integer (format int64).
+object SchemaInteger does Schema {
+    has description is string;
+
+    // Any integer.
+    SchemaInteger(description is string = "") {
+        self.description = description;
+    }
+
+    // The schema\'s JSON.
+    json() is Json {
+        SchemaJson(kind: "integer", format: "int64", description: description).json();
+    }
+}
+
+// A number.
+object SchemaNumber does Schema {
+    has description is string;
+
+    // Any number.
+    SchemaNumber(description is string = "") {
+        self.description = description;
+    }
+
+    // The schema\'s JSON.
+    json() is Json {
+        SchemaJson(kind: "number", format: "", description: description).json();
+    }
+}
+
+// true or false.
+object SchemaBoolean does Schema {
+    has description is string;
+
+    // A boolean.
+    SchemaBoolean(description is string = "") {
+        self.description = description;
+    }
+
+    // The schema\'s JSON.
+    json() is Json {
+        SchemaJson(kind: "boolean", format: "", description: description).json();
+    }
+}
+
+// An array of items.
+object SchemaArray does Schema {
+    has items is Schema;
+
+    // An array whose every element is items.
+    SchemaArray(items is Schema) {
+        self.items = items;
+    }
+
+    // The schema\'s JSON.
+    json() is Json {
+        Json(JsonField("type", "array"), JsonField("items", items.json()));
+    }
+}
+
+// One property of an object.
+object SchemaProperty {
+    has name is string;
+    has schema is Schema;
+    has required is bool;
+
+    // name holding schema; required when the object must have it.
+    SchemaProperty(name is string, schema is Schema, required is bool = false) {
+        self.name = name;
+        self.schema = schema;
+        self.required = required;
+    }
+
+    // What a schema object reads of it.
+    cap Spec {
+        // The property's name.
+        name is string {
+            name;
+        }
+
+        // Whether it is required.
+        required is bool {
+            required;
+        }
+    }
+
+    // The property's schema.
+    // The schema\'s JSON.
+    json() is Json {
+        schema.json();
+    }
+}
+
+// An object with named properties; no others are allowed.
+object SchemaObject does Schema {
+    has properties is @SchemaProperty;
+
+    // An object of properties, in the order given.
+    SchemaObject(properties is @SchemaProperty) {
+        self.properties = properties;
+    }
+
+    // The schema\'s JSON.
+    json() is Json {
+        let members is @JsonField = properties.map() -> property {
+            JsonField(property::Spec::name, property.json());
+        };
+        let required is @Json = properties.filter() -> property {
+            property::Spec::required;
+        }.map() -> property {
+            Json(property::Spec::name);
+        };
+        let base is @JsonField = [
+            JsonField("type", "object"),
+            JsonField("properties", Json(fields: members)),
+        ];
+        let tail is @JsonField = if required.size() > 0 {
+            [JsonField("required", Json(items: required))];
+        }
+        else {
+            [];
+        };
+        Json(fields: base + tail + [JsonField("additionalProperties", false)]);
+    }
+}
+
+// A schema of the document's components: #/components/schemas/name.
+object SchemaReference does Schema {
+    has name is string;
+
+    // The component called name.
+    SchemaReference(name is string) {
+        self.name = name;
+    }
+
+    // The schema\'s JSON.
+    json() is Json {
+        Json(JsonField("$ref", "#/components/schemas/" + name));
+    }
+}
+
+hidden object SchemaJson {
+    has kind, format, description is string;
+
+    SchemaJson(:kind, :format, :description);
+
+    // The schema\'s JSON.
+    json() is Json {
+        let base is @JsonField = [JsonField("type", kind)];
+        let formatted is @JsonField = if format == "": [] else: [JsonField("format", format)];
+        let described is @JsonField = if description == "" {
+            [];
+        }
+        else {
+            [JsonField("description", description)];
+        };
+        Json(fields: base + formatted + described);
+    }
+}
+
+test "schemas say themselves in a fixed member order" {
+    let note = SchemaObject(
+        properties: [
+            SchemaProperty(name: "id", schema: SchemaInteger(), required: true),
+            SchemaProperty(name: "body", schema: SchemaString(description: "Text"), required: true),
+            SchemaProperty(name: "tags", schema: SchemaArray(SchemaString()))
+        ]
+    );
+    test.is(
+        note.json().string(),
+        "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\",\"format\":\"int64\"}," +
+            "\"body\":{\"type\":\"string\",\"description\":\"Text\"},\"tags\":{\"type\":\"array\"," +
+            "\"items\":{\"type\":\"string\"}}},\"required\":[\"id\",\"body\"],\"additionalProperties\":false}"
+    );
+    test.is(SchemaReference("Note").json().string(), "{\"$ref\":\"#/components/schemas/Note\"}");
+}

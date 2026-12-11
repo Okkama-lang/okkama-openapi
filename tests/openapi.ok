@@ -1,0 +1,143 @@
+module openapi_suite;
+
+// The document against the example's real routes, its problems, its bytes
+// and how it is served (WebTestClient: no sockets).
+
+import "src/notes_api" take NotesApi;
+import "pkg/openapi/src/openapi" take OpenApiDocument, OpenApiOperation, OpenApiParameter,
+    OpenApiResponse, OpenApiRoutesCheck, ParameterPlace;
+import "pkg/openapi/src/schema" take SchemaInteger, SchemaReference;
+import "web/routing" take WebRoutes, Get, WebRouting;
+import "web/request" take WebRequest;
+import "web/reply" take TextReply;
+import "web/testing" take WebTestClient;
+import "http/message" take Responding;
+import "http/method" take Method;
+
+// An endpoint for routes that only need to exist.
+hidden object Nothing {
+    Nothing();
+
+    async answer(request is WebRequest) is Responding {
+        TextReply("ok");
+    }
+}
+
+test "the example's document is consistent and matches its public routes" {
+    let api = NotesApi();
+    test.is(api.document().problems(), []);
+    test.is(
+        OpenApiRoutesCheck(document: api.document(), routes: api.routes(), private: ["/admin"])
+            .problems(),
+        []
+    );
+    // The admin route is served but must be declared private.
+    test.is(
+        OpenApiRoutesCheck(document: api.document(), routes: api.routes()).problems(),
+        ["route GET /admin/stats is not documented"]
+    );
+}
+
+test "one declaration always gives the same bytes, paths sorted and methods in order" {
+    let text = NotesApi().document().text();
+    test.is(NotesApi().document().text(), text);
+    test.ok(
+        text.starts_with("{\n  \"openapi\": \"3.1.0\",\n  \"info\": {\n    \"title\": \"Notes\",")
+    );
+    let notes = text.find("\"/notes\": {") else -1;
+    let one = text.find("\"/notes/{id}\": {") else -1;
+    test.ok(notes > 0 && one > notes);
+    let get = text.find("\"operationId\": \"listNotes\"") else -1;
+    let post = text.find("\"operationId\": \"addNote\"") else -1;
+    test.ok(get > 0 && post > get);
+    test.ok(!text.contains("admin"));
+}
+
+test "inconsistent declarations are named" {
+    let nothing = Nothing();
+    let broken = OpenApiDocument(
+        title: "Broken",
+        version: "0",
+        operations: [
+            OpenApiOperation(
+                method: Method.get,
+                path: "/items/{id}",
+                id: "item",
+                responses: [
+                    OpenApiResponse(
+                        status: 200,
+                        description: "x",
+                        schema: [SchemaReference("Item")]
+                    )
+                ]
+            ),
+            OpenApiOperation(
+                method: Method.get,
+                path: "/things/:name",
+                id: "item",
+                parameters: [
+                    OpenApiParameter(
+                        name: "id",
+                        place: ParameterPlace.path,
+                        schema: SchemaInteger()
+                    )
+                ],
+                responses: [
+                    OpenApiResponse(status: 200, description: "x"),
+                    OpenApiResponse(status: 200, description: "y"),
+                    OpenApiResponse(status: 700, description: "z")
+                ]
+            ),
+            OpenApiOperation(
+                method: Method.delete,
+                path: "/admin/all",
+                id: "bad id!",
+                responses: []
+            )
+        ]
+    );
+    test.is(broken.problems(), [
+        "GET /items/{id}: path parameter {id} is not declared",
+        "GET /things/{name}: path parameter {name} is not declared",
+        "GET /things/{name}: path parameter id is not in the path",
+        "GET /things/{name}: status 700 is not an HTTP status",
+        "GET /things/{name}: status 200 is described twice",
+        "DELETE /admin/all: no responses",
+        "DELETE /admin/all: operation id 'bad id!' is empty or not [A-Za-z0-9_.-]",
+        "operation id 'item' is repeated",
+        "#/components/schemas/Item is referenced but not defined",
+    ]);
+    let routes is @WebRouting = [
+        Get(path: "/items/{id}", endpoint: nothing.answer),
+        Get(path: "/other", endpoint: nothing.answer)
+    ];
+    test.is(OpenApiRoutesCheck(document: broken, routes: routes, private: ["/admin"]).problems(), [
+        "documented GET /things/{name} has no route",
+        "documented DELETE /admin/all has no route",
+        "route GET /other is not documented",
+        "private route DELETE /admin/all is documented",
+    ]);
+}
+
+async test "the document and Swagger UI are served only where they are added" {
+    let api = NotesApi();
+    let client = WebTestClient(WebRoutes(api.served(ui: true)...));
+    let spec = await client.get("/api-docs/openapi.json");
+    test.is(spec::Head::code, 200);
+    test.is(spec::Head::headers.text("Cache-Control"), "no-cache");
+    test.is(await spec.text(), api.document().json().string());
+    let page = await client.get("/api-docs");
+    test.is(page::Head::code, 200);
+    test.ok(page::Head::headers.text("Content-Security-Policy").starts_with("default-src 'none'"));
+    let html = await page.text();
+    test.ok(html.contains("swagger-ui-dist@5.17.14/swagger-ui-bundle.js\" integrity=\"sha384-"));
+    test.ok(!html.contains("<script>"));
+    test.is((await client.get("/api-docs/openapi-ui.js"))::Head::code, 200);
+    let plain = WebTestClient(WebRoutes(api.served(ui: false)...));
+    test.is((await plain.get("/api-docs/openapi.json"))::Head::code, 200);
+    test.is((await plain.get("/api-docs"))::Head::code, 404);
+    test.is(
+        (await WebTestClient(WebRoutes(api.routes()...)).get("/api-docs/openapi.json"))::Head::code,
+        404
+    );
+}

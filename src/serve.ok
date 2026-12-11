@@ -1,0 +1,111 @@
+module openapi/serve;
+
+// The document and, if asked for, Swagger UI as routes of the application.
+//
+//     WebRoutes(
+//         Get(path: "/notes/:id", endpoint: notes.show),
+//         Scope("/api-docs", OpenApiServing(document: document, ui: true).routes()...),
+//     );
+//
+// `openapi.json` answers the document (Cache-Control: no-cache). With ui,
+// the page at the scope's root loads Swagger UI 5.17.14 from jsDelivr with
+// subresource integrity, and a Content-Security-Policy that allows that CDN
+// and nothing else; nothing is served unless these routes are added, and they
+// answer only what the document holds, which names no private route.
+
+import "json" take Json;
+import "web/routing" take Get, WebRouting;
+import "web/reply" take JsonReply, HtmlReply, BytesReply;
+import "encoding/utf" take Utf8Encoded;
+import "web/request" take WebRequest;
+import "http/message" take Responding;
+import "http/header" take Headers, Header;
+import "openapi" take OpenApiDocument;
+
+// The routes that serve a document.
+object OpenApiServing {
+    has document is OpenApiDocument;
+    has ui is bool;
+
+    // document at openapi.json; with ui, Swagger UI at "".
+    OpenApiServing(document is OpenApiDocument, ui is bool = false) {
+        self.document = document;
+        self.ui = ui;
+    }
+
+    // The routes to add, under a Scope of the caller's choice.
+    routes() is @WebRouting {
+        let endpoints = OpenApiEndpoints(document.json());
+        let spec is @WebRouting = [Get(path: "/openapi.json", endpoint: endpoints.spec)];
+        let page is @WebRouting = if ui {
+            [
+                Get(path: "", endpoint: endpoints.page),
+                Get(path: "/openapi-ui.js", endpoint: endpoints.script)
+            ];
+        }
+        else {
+            [];
+        };
+        spec + page;
+    }
+}
+
+hidden object OpenApiEndpoints {
+    has json is Json;
+
+    OpenApiEndpoints(json is Json) {
+        self.json = json;
+    }
+
+    async spec(request is WebRequest) is Responding {
+        JsonReply(value: json, headers: Headers(Header(name: "Cache-Control", value: "no-cache")));
+    }
+
+    async page(request is WebRequest) is Responding {
+        HtmlReply(
+            html: SwaggerPage().html(),
+            headers: Headers(
+                Header(name: "Content-Security-Policy", value: SwaggerPage().policy()),
+                Header(name: "X-Content-Type-Options", value: "nosniff")
+            )
+        );
+    }
+
+    async script(request is WebRequest) is Responding {
+        BytesReply(
+            bytes: Utf8Encoded(SwaggerPage().script()).bytes(),
+            media_type: "text/javascript; charset=utf-8",
+            headers: Headers(Header(name: "X-Content-Type-Options", value: "nosniff"))
+        );
+    }
+}
+
+// Swagger UI's page, its assets pinned by version and hash.
+hidden object SwaggerPage {
+    SwaggerPage();
+
+    html() is string {
+        let base = "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.17.14/";
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n" +
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>API</title>\n" +
+            "<link rel=\"stylesheet\" href=\"" + base + "swagger-ui.css\" integrity=\"" +
+            "sha384-wxLW6kwyHktdDGr6Pv1zgm/VGJh99lfUbzSn6HNHBENZlCN7W602k9VkGdxuFvPn\" crossorigin=\"anonymous\">\n" +
+            "</head>\n<body>\n<div id=\"swagger-ui\" data-url=\"openapi.json\"></div>\n" +
+            "<script src=\"" + base + "swagger-ui-bundle.js\" integrity=\"" +
+            "sha384-wmyclcVGX/WhUkdkATwhaK1X1JtiNrr2EoYJ+diV3vj4v6OC5yCeSu+yW13SYJep\" crossorigin=\"anonymous\"></script>\n" +
+            "<script src=\"openapi-ui.js\"></script>\n</body>\n</html>\n";
+    }
+
+    // Starts Swagger UI on the document beside the page; a file, so the
+    // policy needs no inline script.
+    script() is string {
+        "window.onload = function () {\n" +
+            "  window.ui = SwaggerUIBundle({ url: document.getElementById('swagger-ui').dataset.url, dom_id: '#swagger-ui' });\n" +
+            "};\n";
+    }
+
+    policy() is string {
+        "default-src 'none'; script-src https://cdn.jsdelivr.net 'self'; style-src https://cdn.jsdelivr.net; " +
+            "img-src data: https://cdn.jsdelivr.net; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'";
+    }
+}
