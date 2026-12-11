@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, "work/**"]
+  workflow_dispatch:
+
+# Read-only token; no job needs more.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OKKAMA_VERSION: "0.7.5"
+
+jobs:
+  okkama:
+    name: Okkama 0.7.5 (fmt, lint, check, unit tests, clean Blade project, suites, OpenAPI 3.1 validation)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Okkama ${{ env.OKKAMA_VERSION }} (checksum verified)
+        run: |
+          scripts/install-okkama.sh "$OKKAMA_VERSION" linux-x86_64 "$RUNNER_TEMP/okkama"
+          echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
+      - name: Format
+        run: okkama fmt --check src/*.ok tests/*.ok examples/*.ok
+      - name: Lint and check the package
+        run: |
+          for f in src/*.ok; do okkama lint "$f"; okkama check "$f"; done
+      - name: Unit tests
+        run: okkama run -t src/schema.ok
+      - name: Clean Blade project; sync, check and lint every program
+        run: OKKAMA_OPENAPI_CHECK_ONLY=1 scripts/okkama-tests.sh
+      - name: blade build, the printed document compared, the suites
+        run: scripts/okkama-tests.sh
+      - name: The example's document is valid OpenAPI 3.1 (openapi-spec-validator 0.7.2)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/oas"
+          "$RUNNER_TEMP/oas/bin/pip" install --quiet "openapi-spec-validator==0.7.2"
+          "$RUNNER_TEMP/oas/bin/openapi-spec-validator" --schema 3.1.0 examples/notes.openapi.json

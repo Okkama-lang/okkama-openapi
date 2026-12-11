@@ -1,0 +1,623 @@
+module openapi;
+
+// OpenAPI 3.1 documents for Okkama web routes, from what the code declares
+// about each operation: nothing is guessed from a handler.
+//
+//     let document = OpenApiDocument(
+//         title: "Notes",
+//         version: "1.0.0",
+//         operations: [
+//             OpenApiOperation(
+//                 method: Method.get,
+//                 path: "/notes/:id",
+//                 id: "showNote",
+//                 parameters: [OpenApiParameter(name: "id", place: ParameterPlace.path, schema: SchemaInteger())],
+//                 responses: [
+//                     OpenApiResponse(status: 200, description: "The note", schema: [SchemaReference("Note")]),
+//                     OpenApiResponse(status: 404, description: "No such note")
+//                 ]
+//             )
+//         ],
+//         components: [OpenApiComponent(name: "Note", schema: note)]
+//     );
+//     document.problems();                         // [] when it is consistent
+//     OpenApiRoutesCheck(document: document, routes: routes, private: ["/admin"]).problems();
+//     document.text();                             // the JSON, two-space indented
+//
+// Paths may be written as the routes write them (`/notes/:id`, `/notes/{id}`,
+// `/files/*rest`); the document says `/notes/{id}`. Paths and, within a path,
+// methods come out sorted, so one declaration always gives the same bytes.
+// Serving the document and Swagger UI is opt-in (openapi/serve).
+
+import "json" take Json, JsonField;
+import "http/method" take Method, MethodName;
+import "web/routing" take WebRouting;
+import "async/atomic" take Atomic;
+import "schema" take Schema;
+import "collections/ordering" take SortedBy;
+
+// Where a parameter travels.
+enum ParameterPlace = (
+    // A {name} part of the path; always required.
+    path,
+    // The query string.
+    query,
+    // A request header.
+    header
+);
+
+// One input of an operation.
+object OpenApiParameter {
+    has name is string;
+    has place is ParameterPlace;
+    has schema is Schema;
+    has required is bool;
+    has description is string;
+
+    // name in place, described by schema; a path parameter is always required.
+    OpenApiParameter(
+        name is string,
+        place is ParameterPlace,
+        schema is Schema,
+        required is bool = false,
+        description is string = ""
+    ) {
+        self.name = name;
+        self.place = place;
+        self.schema = schema;
+        self.required = required || place == ParameterPlace.path;
+        self.description = description;
+    }
+
+    // What the document reads of it.
+    cap Spec {
+        // The name.
+        name is string {
+            name;
+        }
+
+        // Where it travels.
+        place is ParameterPlace {
+            place;
+        }
+    }
+
+    // The parameter object.
+    json() is Json {
+        let where = match place {
+            case ParameterPlace.path {
+                "path";
+            }
+            case ParameterPlace.query {
+                "query";
+            }
+            case ParameterPlace.header {
+                "header";
+            }
+        };
+        let base is @JsonField = [JsonField("name", name), JsonField("in", where)];
+        let described is @JsonField = if description == "" {
+            [];
+        }
+        else {
+            [JsonField("description", description)];
+        };
+        Json(
+            fields: base + described + [
+                JsonField("required", required),
+                JsonField("schema", schema.json())
+            ]
+        );
+    }
+}
+
+// A request body.
+object OpenApiRequest {
+    has schema is Schema;
+    has media is string;
+    has required is bool;
+
+    // A body of media described by schema.
+    OpenApiRequest(
+        schema is Schema,
+        media is string = "application/json",
+        required is bool = true
+    ) {
+        self.schema = schema;
+        self.media = media;
+        self.required = required;
+    }
+
+    // The request body object.
+    json() is Json {
+        Json(
+            JsonField("required", required),
+            JsonField("content", Json(JsonField(media, Json(JsonField("schema", schema.json())))))
+        );
+    }
+}
+
+// One answer of an operation.
+object OpenApiResponse {
+    has status is int;
+    has description is string;
+    has schema is @Schema;
+    has media is string;
+
+    // status with description; schema, when given, describes the body.
+    OpenApiResponse(
+        status is int,
+        description is string,
+        schema is @Schema = [],
+        media is string = "application/json"
+    ) {
+        self.status = status;
+        self.description = description;
+        self.schema = schema;
+        self.media = media;
+    }
+
+    // What the document reads of it.
+    cap Spec {
+        // The status code.
+        status is int {
+            status;
+        }
+    }
+
+    // The response object.
+    json() is Json {
+        let base is @JsonField = [JsonField("description", description)];
+        let content is @JsonField = schema.map() -> body {
+            JsonField("content", Json(JsonField(media, Json(JsonField("schema", body.json())))));
+        };
+        Json(fields: base + content);
+    }
+}
+
+// One operation: a method on a path.
+object OpenApiOperation {
+    has method is Method;
+    has path, id, summary is string;
+    has tags is @string;
+    has parameters is @OpenApiParameter;
+    has request is @OpenApiRequest;
+    has responses is @OpenApiResponse;
+
+    // method on path (in route syntax or OpenAPI's), called id.
+    OpenApiOperation(
+        method is Method,
+        path is string,
+        id is string,
+        responses is @OpenApiResponse,
+        summary is string = "",
+        tags is @string = [],
+        parameters is @OpenApiParameter = [],
+        request is @OpenApiRequest = []
+    ) {
+        self.method = method;
+        self.path = path;
+        self.id = id;
+        self.summary = summary;
+        self.tags = tags;
+        self.parameters = parameters;
+        self.request = request;
+        self.responses = responses;
+    }
+
+    // What the document and its checks read of it.
+    cap Spec {
+        // The path as OpenAPI writes it.
+        path is string {
+            OpenApiPath(path).text();
+        }
+
+        // The method's lowercase name, as an OpenAPI path item keys it.
+        method is string {
+            MethodName(method).string().lower();
+        }
+
+        // The operation id.
+        id is string {
+            id;
+        }
+    }
+
+    // The operation object.
+    json() is Json {
+        let base is @JsonField = [JsonField("operationId", id)];
+        let summarized is @JsonField = if summary == "": [] else: [JsonField("summary", summary)];
+        let tagged is @JsonField = if tags.size() == 0 {
+            [];
+        }
+        else {
+            [JsonField("tags", Json(items: tags.map() -> tag {
+                Json(tag);
+            }))];
+        };
+        let inputs is @JsonField = if parameters.size() == 0 {
+            [];
+        }
+        else {
+            [JsonField("parameters", Json(items: parameters.map() -> parameter {
+                parameter.json();
+            }))];
+        };
+        let body is @JsonField = request.map() -> origin {
+            JsonField("requestBody", origin.json());
+        };
+        let ordered = SortedBy(origin: responses, key: (response is OpenApiResponse) is int {
+            response::Spec::status;
+        });
+        let answers is @JsonField = (0..ordered.size()).map() -> index {
+            let response = ordered.item(index);
+            JsonField(response::Spec::status.string(), response.json());
+        };
+        Json(
+            fields: base + summarized + tagged + inputs + body + [
+                JsonField("responses", Json(fields: answers))
+            ]
+        );
+    }
+
+    // The JSON text of its parameters, body and responses, each said on its
+    // own, so a reference check works even when two responses share a status.
+    parts() is string {
+        let texts is @string = parameters.map() -> parameter {
+            parameter.json().string();
+        } + request.map() -> body {
+            body.json().string();
+        } + responses.map() -> response {
+            response.json().string();
+        };
+        texts.join("\n");
+    }
+
+    // What is wrong with it on its own.
+    problems() is @string {
+        let name = self::Spec::method.upper() + " " + self::Spec::path;
+        let templated = OpenApiPath(path).parameters();
+        let declared is @string = parameters.filter() -> parameter {
+            parameter::Spec::place == ParameterPlace.path;
+        }.map() -> parameter {
+            parameter::Spec::name;
+        };
+        let undeclared is @string = templated.filter() -> part {
+            !declared.contains(part);
+        }.map() -> part {
+            name + ": path parameter {" + part + "} is not declared";
+        };
+        let unused is @string = declared.filter() -> part {
+            !templated.contains(part);
+        }.map() -> part {
+            name + ": path parameter " + part + " is not in the path";
+        };
+        let statuses is @int = responses.map() -> response {
+            response::Spec::status;
+        };
+        let bad_status is @string = statuses.filter() -> status {
+            status < 100 || status > 599;
+        }.map() -> status {
+            name + ": status " + status.string() + " is not an HTTP status";
+        };
+        let repeated is @string = (0..statuses.size()).filter() -> index {
+            (0..index).filter() -> before {
+                statuses[before] == statuses[index];
+            }.size() > 0;
+        }.map() -> index {
+            name + ": status " + statuses[index].string() + " is described twice";
+        };
+        let unanswered is @string = if responses.size() == 0: [name + ": no responses"] else: [];
+        let id_ok = id != ""
+            && id.characters().filter() -> character {
+                !"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-".contains(
+                    character.string()
+                );
+            }.size() == 0;
+        let bad_id is @string = if id_ok: [] else: [
+            name + ": operation id '" + id + "' is empty or not [A-Za-z0-9_.-]"
+        ];
+        undeclared + unused + bad_status + repeated + unanswered + bad_id;
+    }
+}
+
+// A named schema under #/components/schemas.
+object OpenApiComponent {
+    has name is string;
+    has schema is Schema;
+
+    // schema called name.
+    OpenApiComponent(name is string, schema is Schema) {
+        self.name = name;
+        self.schema = schema;
+    }
+
+    // What the document reads of it.
+    cap Spec {
+        // The component's name.
+        name is string {
+            name;
+        }
+    }
+
+    // The schema.
+    json() is Json {
+        schema.json();
+    }
+}
+
+// An OpenAPI 3.1 document.
+object OpenApiDocument {
+    has title, version, description is string;
+    has operations is @OpenApiOperation;
+    has components is @OpenApiComponent;
+
+    // The API called title at version, with its operations and components.
+    OpenApiDocument(
+        title is string,
+        version is string,
+        operations is @OpenApiOperation,
+        components is @OpenApiComponent = [],
+        description is string = ""
+    ) {
+        self.title = title;
+        self.version = version;
+        self.operations = operations;
+        self.components = components;
+        self.description = description;
+    }
+
+    // Each operation as `method /path` (lowercase method, OpenAPI path), for
+    // checks against routes.
+    keys() is @string {
+        operations.map() -> operation {
+            operation::Spec::method + " " + operation::Spec::path;
+        };
+    }
+
+    // The document as JSON.
+    json() is Json {
+        let info_base is @JsonField = [JsonField("title", title), JsonField("version", version)];
+        let info_described is @JsonField = if description == "" {
+            [];
+        }
+        else {
+            [JsonField("description", description)];
+        };
+        let paths = OpenApiPaths(operations).json();
+        let schemas = SortedBy(origin: components, key: (component is OpenApiComponent) is string {
+            component::Spec::name;
+        });
+        let schema_fields is @JsonField = (0..schemas.size()).map() -> index {
+            let component = schemas.item(index);
+            JsonField(component::Spec::name, component.json());
+        };
+        let tail is @JsonField = if components.size() == 0 {
+            [];
+        }
+        else {
+            [JsonField("components", Json(JsonField("schemas", Json(fields: schema_fields))))];
+        };
+        Json(
+            fields: [
+                JsonField("openapi", "3.1.0"),
+                JsonField("info", Json(fields: info_base + info_described)),
+                JsonField("paths", paths)
+            ] + tail
+        );
+    }
+
+    // The JSON text, two-space indented.
+    text() is string {
+        self.json().pretty(2);
+    }
+
+    // What is inconsistent: each operation's own problems, repeated
+    // operation ids, repeated method and path pairs, references to
+    // components that do not exist.
+    problems() is @string {
+        let own is @string = operations.reduce([]) -> all, operation {
+            all + operation.problems();
+        };
+        let ids is @string = operations.map() -> operation {
+            operation::Spec::id;
+        };
+        let keys is @string = operations.map() -> operation {
+            operation::Spec::method.upper() + " " + operation::Spec::path;
+        };
+        let names is @string = components.map() -> component {
+            component::Spec::name;
+        };
+        let texts is @string = operations.map() -> operation {
+            operation.parts();
+        } + components.map() -> component {
+            component.json().string();
+        };
+        let references = OpenApiReferences(texts.join("\n")).names();
+        own +
+            OpenApiRepeats(values: ids, what: "operation id").problems() +
+            OpenApiRepeats(values: keys, what: "operation").problems() +
+            OpenApiRepeats(values: names, what: "component").problems() +
+            references.filter() -> reference {
+                !names.contains(reference);
+            }.map() -> reference {
+                "#/components/schemas/" + reference + " is referenced but not defined";
+            };
+    }
+}
+
+// The operations against the routes that serve them.
+object OpenApiRoutesCheck {
+    has document is OpenApiDocument;
+    has routes is @WebRouting;
+    has private is @string;
+
+    // document against routes; a route under one of the private prefixes
+    // need not be documented, and must not be.
+    OpenApiRoutesCheck(
+        document is OpenApiDocument,
+        routes is @WebRouting,
+        private is @string = []
+    ) {
+        self.document = document;
+        self.routes = routes;
+        self.private = private;
+    }
+
+    // Operations with no route, routes with no operation, documented private
+    // routes.
+    problems() is @string {
+        let served is @string = routes.reduce([]) -> all, routing {
+            all + routing.routes("", []).map() -> route {
+                route.method_token().lower() + " " + OpenApiPath(route.pattern().string()).text();
+            };
+        };
+        let documented = document.keys();
+        let missing is @string = documented.filter() -> key {
+            !served.contains(key);
+        }.map() -> key {
+            "documented " + OpenApiKey(key).text() + " has no route";
+        };
+        let undocumented is @string = served.filter() -> key {
+            !documented.contains(key) && !self.hidden(key);
+        }.map() -> key {
+            "route " + OpenApiKey(key).text() + " is not documented";
+        };
+        let leaked is @string = documented.filter() -> key {
+            self.hidden(key);
+        }.map() -> key {
+            "private route " + OpenApiKey(key).text() + " is documented";
+        };
+        missing + undocumented + leaked;
+    }
+
+    hidden hidden(key is string) is bool {
+        let path = key.slice((key.find(" ") else 0) + 1, key.length());
+        private.filter() -> prefix {
+            path == prefix || path.starts_with(prefix + "/");
+        }.size() > 0;
+    }
+}
+
+// A route's path as OpenAPI writes it: `:id`, `{id}` and `*rest` as `{id}`, `{rest}`.
+hidden object OpenApiPath {
+    has origin is string;
+
+    OpenApiPath(origin is string) {
+        self.origin = origin;
+    }
+
+    text() is string {
+        if origin == "" || origin == "/" {
+            return "/";
+        }
+        origin.split("/").map() -> part {
+            if part.starts_with(":") || part.starts_with("*") {
+                "{" + part.slice(1, part.length()) + "}";
+            }
+            else {
+                part;
+            }
+        }.join("/");
+    }
+
+    parameters() is @string {
+        self.text().split("/").filter() -> part {
+            part.starts_with("{") && part.ends_with("}");
+        }.map() -> part {
+            part.slice(1, part.length() - 1);
+        };
+    }
+}
+
+hidden object OpenApiKey {
+    has key is string;
+
+    OpenApiKey(key is string) {
+        self.key = key;
+    }
+
+    text() is string {
+        let space = key.find(" ") else 0;
+        key.slice(0, space).upper() + key.slice(space, key.length());
+    }
+}
+
+// The paths object: paths sorted, methods in OpenAPI's order.
+hidden object OpenApiPaths {
+    has operations is @OpenApiOperation;
+
+    OpenApiPaths(operations is @OpenApiOperation) {
+        self.operations = operations;
+    }
+
+    json() is Json {
+        let paths is @string = operations.reduce([]) -> found, operation {
+            if found.contains(operation::Spec::path) {
+                found;
+            }
+            else {
+                found + [operation::Spec::path];
+            }
+        };
+        let sorted = SortedBy(origin: paths, key: (path is string) is string {
+            path;
+        });
+        let order = ["get", "put", "post", "delete", "options", "head", "patch", "trace"];
+        let items is @JsonField = (0..sorted.size()).map() -> index {
+            let path = sorted.item(index);
+            let here is @OpenApiOperation = operations.filter() -> operation {
+                operation::Spec::path == path;
+            };
+            let fields is @JsonField = order.reduce([]) -> all, method {
+                all + here.filter() -> operation {
+                    operation::Spec::method == method;
+                }.map() -> operation {
+                    JsonField(method, operation.json());
+                };
+            };
+            JsonField(path, Json(fields: fields));
+        };
+        Json(fields: items);
+    }
+}
+
+// Values that appear more than once.
+hidden object OpenApiRepeats {
+    has values is @string;
+    has what is string;
+
+    OpenApiRepeats(:values, :what);
+
+    problems() is @string {
+        let seen = Atomic([""]);
+        let reported = Atomic([""]);
+        let found is @string = [];
+        let problems = Atomic(found);
+        for values -> value {
+            if seen.value().contains(value) && !reported.value().contains(value) {
+                problems.replace(problems.value() + [what + " '" + value + "' is repeated"]);
+                reported.replace(reported.value() + [value]);
+            }
+            seen.replace(seen.value() + [value]);
+        }
+        problems.value();
+    }
+}
+
+// The component names a document's text refers to.
+hidden object OpenApiReferences {
+    has text is string;
+
+    OpenApiReferences(text is string) {
+        self.text = text;
+    }
+
+    names() is @string {
+        let marker = "\"$ref\":\"#/components/schemas/";
+        let parts = text.split(marker);
+        (1..parts.size()).map() -> index {
+            parts[index].slice(0, parts[index].find("\"") else 0);
+        };
+    }
+}

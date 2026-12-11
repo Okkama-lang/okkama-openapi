@@ -1,0 +1,147 @@
+module notes_api;
+
+// A small notes API, its routes and the OpenAPI document that describes them.
+// The admin routes are private: served, never documented.
+
+import "pkg/openapi/src/openapi" take OpenApiDocument, OpenApiOperation, OpenApiParameter,
+    OpenApiRequest, OpenApiResponse, OpenApiComponent, ParameterPlace;
+import "pkg/openapi/src/schema" take SchemaObject, SchemaProperty, SchemaInteger, SchemaString,
+    SchemaArray, SchemaReference;
+import "pkg/openapi/src/serve" take OpenApiServing;
+import "web/routing" take WebRouting, Get, Post, Scope;
+import "web/request" take WebRequest;
+import "web/reply" take JsonReply, CreatedReply, TextReply;
+import "http/message" take Responding;
+import "http/method" take Method;
+import "json" take Json, JsonField;
+
+// The notes endpoints.
+object Notes {
+    // A notes service.
+    Notes();
+
+    // Every note.
+    async list(request is WebRequest) is Responding {
+        JsonReply(value: Json(items: [Json(JsonField("id", 1), JsonField("body", "first"))]));
+    }
+
+    // One note.
+    async show(request is WebRequest) is Responding {
+        JsonReply(value: Json(JsonField("id", 1), JsonField("body", "first")));
+    }
+
+    // A new note.
+    async add(request is WebRequest) is Responding {
+        CreatedReply(
+            location: "/notes/2",
+            value: Json(JsonField("id", 2), JsonField("body", "new"))
+        );
+    }
+
+    // Private statistics.
+    async stats(request is WebRequest) is Responding {
+        TextReply("2 notes");
+    }
+}
+
+// The API: its routes and its document.
+object NotesApi {
+    has notes is Notes;
+
+    // The API over a notes service.
+    NotesApi() {
+        notes = Notes();
+    }
+
+    // The application's own routes.
+    routes() is @WebRouting {
+        [
+            Get(path: "/notes", endpoint: notes.list),
+            Post(path: "/notes", endpoint: notes.add),
+            Get(path: "/notes/:id", endpoint: notes.show),
+            Scope("/admin", Get(path: "/stats", endpoint: notes.stats))
+        ];
+    }
+
+    // The routes with the document and Swagger UI under /api-docs.
+    served(ui is bool) is @WebRouting {
+        let docs is @WebRouting = [
+            Scope("/api-docs", OpenApiServing(document: self.document(), ui: ui).routes())
+        ];
+        self.routes() + docs;
+    }
+
+    // What the public routes take and answer.
+    document() is OpenApiDocument {
+        let note = SchemaObject(
+            properties: [
+                SchemaProperty(name: "id", schema: SchemaInteger(), required: true),
+                SchemaProperty(name: "body", schema: SchemaString(), required: true)
+            ]
+        );
+        let draft = SchemaObject(
+            properties: [SchemaProperty(name: "body", schema: SchemaString(), required: true)]
+        );
+        OpenApiDocument(
+            title: "Notes",
+            version: "1.0.0",
+            description: "Short notes.",
+            operations: [
+                OpenApiOperation(
+                    method: Method.get,
+                    path: "/notes",
+                    id: "listNotes",
+                    summary: "Every note",
+                    tags: ["notes"],
+                    responses: [
+                        OpenApiResponse(
+                            status: 200,
+                            description: "The notes",
+                            schema: [SchemaArray(SchemaReference("Note"))]
+                        )
+                    ]
+                ),
+                OpenApiOperation(
+                    method: Method.post,
+                    path: "/notes",
+                    id: "addNote",
+                    tags: ["notes"],
+                    request: [OpenApiRequest(schema: SchemaReference("Draft"))],
+                    responses: [
+                        OpenApiResponse(
+                            status: 201,
+                            description: "Created",
+                            schema: [SchemaReference("Note")]
+                        ),
+                        OpenApiResponse(status: 400, description: "Not a draft")
+                    ]
+                ),
+                OpenApiOperation(
+                    method: Method.get,
+                    path: "/notes/:id",
+                    id: "showNote",
+                    tags: ["notes"],
+                    parameters: [
+                        OpenApiParameter(
+                            name: "id",
+                            place: ParameterPlace.path,
+                            schema: SchemaInteger()
+                        )
+                    ],
+                    responses: [
+                        OpenApiResponse(
+                            status: 200,
+                            description: "The note",
+                            schema: [SchemaReference("Note")]
+                        ),
+                        OpenApiResponse(status: 404, description: "No such note")
+                    ]
+                )
+            ],
+            components: [
+                OpenApiComponent(name: "Note", schema: note),
+                OpenApiComponent(name: "Draft", schema: draft)
+            ]
+        );
+    }
+}

@@ -1,0 +1,26 @@
+module notes;
+
+// Serves the notes API with its OpenAPI document and Swagger UI under
+// /api-docs, or with `-- --openapi` prints the document and stops.
+//
+//     blade run                  # http://127.0.0.1:8000/api-docs
+//     blade run -- --openapi     # the document's JSON
+
+import "src/notes_api" take NotesApi;
+import "web/app" take WebApplication;
+import "web/routing" take WebRoutes;
+import "cli/arguments" take ProcessArguments;
+import "io/stdout" take Stdout;
+
+async main() is int {
+    let api = NotesApi();
+    if ProcessArguments().strings().contains("--openapi") {
+        Stdout().writeln(api.document().text());
+        return 0;
+    }
+    await WebApplication(WebRoutes(api.served(ui: true)...)).listen(
+        address: "127.0.0.1",
+        port: 8000
+    );
+    0;
+}
