@@ -19,7 +19,7 @@ with this repository checked out beside your project; `blade sync` installs it i
 
 ## Describing operations
 
-```okkama
+```typescript
 let note = SchemaObject(
     properties: [
         SchemaProperty(name: "id", schema: SchemaInteger(), required: true),
@@ -66,7 +66,7 @@ reference to a component that does not exist.
 `WebRouting` values the application serves: a documented operation with no route, a route that is not documented,
 and a route under one of the `private` prefixes that is documented. Put it in a test:
 
-```okkama
+```typescript
 test "the API document matches the routes" {
     let api = NotesApi();
     test.is(api.document().problems(), []);
@@ -76,7 +76,7 @@ test "the API document matches the routes" {
 
 ## Serving (opt-in)
 
-```okkama
+```typescript
 let docs is @WebRouting = [Scope("/api-docs", OpenApiServing(document: document, ui: true).routes())];
 WebRoutes(api.routes() + docs...)
 ```
